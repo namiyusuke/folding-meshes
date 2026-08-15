@@ -1,7 +1,9 @@
 uniform float time;
+uniform float progress;
+uniform sampler2D uTexture1;
+uniform sampler2D uTexture2;
 varying vec2 vUv;
-varying vec3 vNormal;
 
 void main() {
-  gl_FragColor = vec4(vNormal * 0.5 + 0.5, 1.0);
+  gl_FragColor = vec4(vUv.x, vUv.y, 1.0, 1.0);
 }

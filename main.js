@@ -1,50 +1,123 @@
-import * as THREE from "three";
-import vertex from "./shader/vertex.glsl";
-import fragment from "./shader/fragment.glsl";
-import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
-import { DRACOLoader, GLTFLoader, WebGL } from "three/examples/jsm/Addons.js";
+import * as THREE from "three/webgpu";
+import { uv, texture, mix, uniform ,Fn,vec4, textureLoad, positionLocal,vec2,vec3,sin,rotate,pow,smoothstep,frontFacing} from "three/tsl";
 import GUI from "lil-gui";
-const model = "/face.glb";
+const t0 = "/t0.avif";
+const t1 = "/t1.jpg";
+const t2 = "/t2.avif";
+import { easeInOutCubic, easeOutQuad } from 'tsl-easings';
+import { smootherstep } from "three/src/math/MathUtils.js";
+
+// progress(0..1) のタイムラインから [start,end] の区間だけを 0..1 に切り出す。
+// 区間外は clamp されるので「その段階が始まる前 / 終わった後」は止まったままになる
+const stage = (p, start, end) => p.sub(start).div(end - start).clamp(0, 1);
+const Z_TRAVEL = 1.2; // 段階2でカメラ側へ寄る距離
 
 export default class Sketch {
   constructor(options) {
     this.scene = new THREE.Scene();
-
     this.container = options.dom;
     this.width = this.container.offsetWidth;
     this.height = this.container.offsetHeight;
 
-    this.renderer = new THREE.WebGLRenderer({
+    this.renderer = new THREE.WebGPURenderer({
       antialias: true,
       alpha: true,
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(this.width, this.height);
-    this.renderer.setClearColor(0xeeeeee, 1);
+    this.renderer.setClearColor(0x777777, 1);
     this.container.appendChild(this.renderer.domElement);
-
-    this.dracoLoader = new DRACOLoader();
-    this.dracoLoader.setDecoderPath("https://www.gstatic.com/draco/versioned/decoders/1.5.7/");
-    this.gltf = new GLTFLoader();
-    this.gltf.setDRACOLoader(this.dracoLoader);
-
     this.camera = new THREE.PerspectiveCamera(70, this.width / this.height, 0.01, 1000);
-    this.camera.position.set(0, 0, 2);
-    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.camera.position.set(0, 0, 1);
 
     this.isPlaying = true;
     this.time = 0;
 
-    this.sourceRenderTarget= new THREE.WebGLRenderTarget(this.width,this.height);
-    this.renderTarget1= new THREE.WebGLRenderTarget(this.width,this.height);
-    this.renderTarget2= new THREE.WebGLRenderTarget(this.width,this.height);
+    this.loader = new THREE.TextureLoader();
+    this.textures = [this.loader.load(t1), this.loader.load(t2)];
+    this.textures.forEach((t) => (t.colorSpace = THREE.SRGBColorSpace));
 
-    this.setupSetting();
-    this.setPostProcessing();
+    // NodeMaterial に material.uniforms は無いので TSL の uniform ノードで持つ
+    this.uniforms = {
+      time: uniform(0),
+      progress: uniform(0),
+      resolution: uniform(new THREE.Vector4()),
+    };
+    this.settings = { progress: 0 };
+    this.anim = null; // ボタン押下中のトゥイーン状態
+  }
+
+  // WebGPU のデバイス取得は非同期なので constructor から分離する
+  async init() {
+    await this.renderer.init();
     this.addObjects();
     this.resize();
     this.setupResize();
-    this.render();
+    this.setupGUI();
+    this.setupPointer();
+    this.renderer.setAnimationLoop(this.render.bind(this));
+  }
+
+  setupGUI() {
+    this.gui = new GUI();
+    this.progressCtrl = this.gui
+      .add(this.settings, "progress", 0, 1, 0.01)
+      .onChange((value) => {
+        this.anim = null; // スライダーを触ったらトゥイーンを止める
+        this.uniforms.progress.value = value;
+      });
+  }
+
+  // メッシュ自体をクリックしたときだけトグルする
+  // 折りたたみは頂点シェーダ側の変形なので、レイキャストの当たり判定は
+  // 変形前の平面（progress=0 の見た目）のまま。折った状態でも元の矩形をクリックで戻る
+  setupPointer() {
+    this.raycaster = new THREE.Raycaster();
+    this.pointer = new THREE.Vector2();
+    const el = this.renderer.domElement;
+
+    const updatePointer = (e) => {
+      const rect = el.getBoundingClientRect();
+      this.pointer.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+      this.pointer.y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+    };
+
+    const hitMesh = () => {
+      this.raycaster.setFromCamera(this.pointer, this.camera);
+      return this.raycaster.intersectObject(this.mesh, false).length > 0;
+    };
+
+    el.addEventListener("pointermove", (e) => {
+      updatePointer(e);
+      el.style.cursor = hitMesh() ? "pointer" : "";
+    });
+
+    el.addEventListener("pointerdown", (e) => {
+      updatePointer(e);
+      if (!hitMesh()) return;
+      const to = this.uniforms.progress.value < 0.5 ? 1 : 0;
+      this.animateProgress(to, 2400); // 2段階ぶんの尺
+    });
+  }
+
+  animateProgress(to, duration = 1600) {
+    this.anim = {
+      from: this.uniforms.progress.value,
+      to,
+      start: performance.now(),
+      duration,
+    };
+  }
+
+  updateProgressAnim() {
+    if (!this.anim) return;
+    const { from, to, start, duration } = this.anim;
+    const t = Math.min((performance.now() - start) / duration, 1);
+    const value = from + (to - from) * t;
+    this.uniforms.progress.value = value;
+    this.settings.progress = value;
+    this.progressCtrl?.updateDisplay();
+    if (t === 1) this.anim = null;
   }
 
   setupResize() {
@@ -57,8 +130,7 @@ export default class Sketch {
     this.renderer.setSize(this.width, this.height);
     this.camera.aspect = this.width / this.height;
     this.camera.updateProjectionMatrix();
-
-    this.material.uniforms.resolution.value.set(
+    this.uniforms.resolution.value.set(
       this.width,
       this.height,
       1 / this.width,
@@ -67,165 +139,77 @@ export default class Sketch {
   }
 
   addObjects() {
-    this.material = new THREE.ShaderMaterial({
-      side: THREE.DoubleSide,
-      uniforms: {
-        time: { value: 0 },
-        resolution: { value: new THREE.Vector4() },
-        mosaic: { value: this.setting.mosaic },
-        progress: { value: this.setting.progress },
-        triScale: { value: this.setting.triScale },
-
-      },
-      vertexShader: vertex,
-      fragmentShader: fragment,
+    this.material = new THREE.MeshBasicNodeMaterial({
+      color:0xff000000,
+      side:THREE.DoubleSide,
+      wireframe:false
     });
+    const mymap = new THREE.TextureLoader().load(t1);
+    // uniform() は呼ぶたびに別ノードになるので、必ず this.uniforms の実体を使う
+    const { time, progress } = this.uniforms;
+    mymap.colorSpace = THREE.SRGBColorSpace;
+     this.material.colorNode=Fn(()=>{
+      // 裏面は鏡像になるので、回転軸(X)に対応する v を反転して向きを揃える
+      let backUv = vec2(uv().x, uv().y.oneMinus());
+      let finalUv = frontFacing.select(uv(), backUv);
+      return texture(mymap,finalUv)
+    //  return positionLocal;
+     })();
+     this.material.positionNode=Fn(()=>{
+      let pos = positionLocal.toVar();
+      let center = vec3(0,0,.5);
 
-    this.geometry = new THREE.PlaneGeometry(1, 1, 1, 1);
+      // --- 段階1: 折りたたみ（X軸まわりの回転） progress 0.0 → 0.55 ---
+      let pFold = stage(progress, 0.0, 0.55);
+      let offset = uv().y.add(uv().x).mul(0.4).clamp(0,1);
+      // offset で頂点ごとに遅延させた 0..1 のランプ。このままだと両端が折れ線になるので
+      // ランプ自体にもイージングをかけて、各頂点の折れ始め/折れ終わりを滑らかにする
+      let ramp = easeOutQuad(pFold).sub(pow(offset.mul(0.4),2)).div(0.6).clamp(0,1);
+      let smoothProgress = easeInOutCubic(ramp);
+      pos = rotate(pos.sub(center),vec3(smoothProgress.mul(-3.1415),0.0,0.0));
+
+      // --- 段階2: z 方向にカメラへ寄る progress 0.45 → 1.0 ---
+      // 段階1と 0.1 だけ重ねて、回転の終わりと移動の始まりを繋ぐ（完全に分けると間が空いて見える）
+      let pMove = easeInOutCubic(stage(progress, 0.45, 1.0));
+      pos = pos.add(vec3(0, 0, pMove.mul(Z_TRAVEL)));
+
+      return pos;
+     })();
+    // this.material.positionNode=Fn(()=>{
+    //   let pos=positionLocal.toVar();
+    //   let radius = -0.7;
+    //   let center=vec3(0. , 0. , radius);
+    //   let fastScale=smoothstep(0,0.3,progress);
+    //   let fastScaleBack=smoothstep(0.7,1,progress).oneMinus();
+    //   let posSpherical = positionLocal.toVar();
+    //   posSpherical = posSpherical.sub(center);
+    //   posSpherical.yz = posSpherical.yz.normalize();
+    //   posSpherical = posSpherical.mul(vec3(.5,.4,1));
+    //   posSpherical = rotate(posSpherical,vec3(progress.mul(2*3.1415),0,0));
+    //   let final = mix(pos ,posSpherical ,fastScale.mul(fastScaleBack));
+    //   return final
+    //  })();
+    // this.material.colorNode = mix(
+    //   texture(this.textures[0], uv()),
+    //   texture(this.textures[1], uv()),
+    //   this.uniforms.progress
+    // );
+
+    this.geometry = new THREE.PlaneGeometry(1.6, 1, 100, 100);
     this.mesh = new THREE.Mesh(this.geometry, this.material);
-    // this.scene.add(this.mesh);
-    this.gltf.load(model, (gltf) => {
-      const root = gltf.scene;
-      root.traverse((child) => {
-        if (child.isMesh) {
-          child.material =this.material;
-          this.model = child.geometry.toNonIndexed()
-          this.model.center()
-        let pos = this.model.attributes.position.array;
-        let centers = [];
-        for (let i = 0; i < pos.length; i += 9) {
-          let centerX = (pos[i]+ pos[i + 3] + pos[i + 6]) / 3;
-          let centerY = (pos[i + 1] + pos[i + 4] + pos[i + 7]) / 3;
-          let centerZ = (pos[i + 2] + pos[i + 5] + pos[i + 8]) / 3;
-          centers.push(centerX, centerY, centerZ);
-          centers.push(centerX, centerY, centerZ);
-          centers.push(centerX, centerY, centerZ);
-          }
-         this.model.setAttribute("center", new THREE.BufferAttribute(new Float32Array(centers), 3))
-         child.geometry = this.model
-        }
-      });
-      // モデルの中心を原点に合わせる
-      const box = new THREE.Box3().setFromObject(root);
-      const center = box.getCenter(new THREE.Vector3());
-      root.position.sub(center);
-
-      // 中心合わせ後にラップして拡縮（ピボットを保つ）
-      this.modelGroup = new THREE.Group();
-      this.modelGroup.add(root);
-      this.modelGroup.scale.set(0.1, 0.1, 0.1);
-      this.scene.add(this.modelGroup);
-    });
+    this.scene.add(this.mesh);
   }
-  setPostProcessing(){
-    this.orthoCamera=new THREE.OrthographicCamera(-1,1,1,-1,0,1);
-    this.orthoCamera.position.z=1
-    this.orthoScene=new THREE.Scene()
-    this.postMaterial=new THREE.ShaderMaterial({
-      uniforms:{
-        current:{ value:null },
-        prev:{ value:null },
-        start: { value: this.setting.start },
-        time:{value :this.time},
-        translate:{value:this.setting.translate }
-      },
-      vertexShader:/* glsl */`
-        varying vec2 vUv;
-        void main(){
-          vUv = uv;
-          gl_Position = vec4(position, 1.0);
-        }
-      `,
-      fragmentShader:/* glsl */`
-        uniform sampler2D current;
-        uniform sampler2D prev;
-        varying vec2 vUv;
-        uniform float time;
-        uniform float translate;
-        uniform float start;
-        void main(){
-          float PI = 3.14169;
-          vec2 uv =vUv;
-          uv -= vec2(0.5);
-          uv *= vec2(2.,1.);
-          uv /= 2.;
-          uv.y += translate;
-          uv.x += sin(uv.y * PI * 4. + time * .3 ) * .1;
-          uv.x += sin(uv.y * PI * 16. + time * .3 ) * .1;
 
-          uv += vec2(0.5);
-          uv=mix(vUv ,uv,start);
-          vec4 currentColor = texture2D(current ,uv);
-          vec4 prevColor = texture2D(prev ,vUv);
-          vec4 color = vec4(mix(prevColor.rgb, currentColor.rgb, 0.1), 1.);
-
-          gl_FragColor = color;
-        }
-      `,
-    })
-    this.postQuad=new THREE.Mesh(
-      new THREE.PlaneGeometry(2,2),
-      this.postMaterial
-    )
-    this.orthoScene.add(this.postQuad)
-    this.finalScene=new THREE.Scene();
-    this.finalQuad =new THREE.Mesh(
-      new THREE.PlaneGeometry(2,2),
-      new THREE.MeshBasicMaterial({
-        color :0xffffff,
-        map:this.renderTarget1.texture
-      })
-    )
-    this.finalScene.add(this.finalQuad);
-  }
   render() {
     if (!this.isPlaying) return;
     this.time += 0.05;
-    // if (this.modelGroup) {
-    //   this.modelGroup.position.x = .5 * Math.sin(this.time * .6);
-    // }
-    this.material.uniforms.time.value = this.time;
-    this.postMaterial.uniforms.time.value = this.time;
-    requestAnimationFrame(this.render.bind(this));
-    //this.renderer.render(this.scene, this.camera);
-    this.renderer.setRenderTarget(this.sourceRenderTarget);
-    this.renderer.render(this.scene,this.camera);
-    this.postMaterial.uniforms.current.value = this.sourceRenderTarget.texture;
-    this.postMaterial.uniforms.prev.value = this.renderTarget2.texture;
-    this.renderer.setRenderTarget(this.renderTarget1);
-    this.renderer.render(this.orthoScene,this.orthoCamera);
-    this.finalQuad.material.map=this.renderTarget1.texture;
-    this.renderer.setRenderTarget(null);
-    this.renderer.render(this.finalScene, this.orthoCamera);
-    let temp = this.renderTarget1;
-    this.renderTarget1 = this.renderTarget2;
-    this.renderTarget2 = temp;
-  }
-  setupSetting(){
-    this.setting={
-      progress:0,
-      triScale:1,
-      start:0,
-      translate:0
-    }
-    this.gui=new GUI();
-    this.gui.add(this.setting,"progress",0,1,0.01).onChange((val)=>{
-      this.material.uniforms.progress.value=val;
-    });
-    this.gui.add(this.setting,"triScale",0,3,0.01).onChange((val)=>{
-      this.material.uniforms.triScale.value=val;
-    });
-    this.gui.add(this.setting,"start",0.,1.).onChange((val)=>{
-      this.postMaterial.uniforms.start.value=val;
-    });
-    this.gui.add(this.setting,"translate",0.,1.).onChange((val)=>{
-      this.postMaterial.uniforms.translate.value=val;
-         console.log(this.postMaterial.uniforms.translate.value)
-    });
-
+    this.uniforms.time.value = this.time;
+    this.updateProgressAnim();
+    this.renderer.render(this.scene, this.camera);
   }
 }
 
-new Sketch({
+const sketch = new Sketch({
   dom: document.getElementById("container"),
 });
+sketch.init().catch(console.error);
